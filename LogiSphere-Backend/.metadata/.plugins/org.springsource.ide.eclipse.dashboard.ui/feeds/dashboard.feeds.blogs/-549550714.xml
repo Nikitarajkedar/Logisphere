@@ -1,0 +1,535 @@
+<?xml version="1.0" encoding="UTF-8"?><rss xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:atom="http://www.w3.org/2005/Atom" version="2.0"><channel><title><![CDATA[Spring]]></title><description><![CDATA[Level up your Java code and explore what Spring can do for you.]]></description><link>https://spring.io</link><generator>GatsbyJS</generator><lastBuildDate>Mon, 22 Jun 2026 07:54:49 GMT</lastBuildDate><item><title><![CDATA[MongoDB-backed Spring Batch jobs and more in Spring Boot 4.1]]></title><link>https://spring.io/blog/2026/06/21/spring-boot-41-and-spring-batch</link><guid isPermaLink="true">https://spring.io/blog/2026/06/21/spring-boot-41-and-spring-batch</guid><dc:creator><![CDATA[joshlong]]></dc:creator><pubDate>Sun, 21 Jun 2026 00:00:00 GMT</pubDate><content:encoded>&lt;p&gt;Spring Batch was introduced many years before MongoDB existed, and its design assumed the presence of a SQL database in which to store the state of Spring Batch jobs.&lt;/p&gt;
+&lt;p&gt;But that was &lt;em&gt;decades&lt;/em&gt; ago, and a common question for anyone new to Spring Batch was, &lt;em&gt;&quot;Why does this thing need to talk to a SQL database?&quot;&lt;/em&gt; The answer, of course, was that Spring Batch keeps a meticulous record of every job, step, and execution in a &lt;code&gt;JobRepository&lt;/code&gt;, and for years that repository spoke one dialect: SQL. If you were happily living in MongoDB-land, you still had to drag a Postgres or MySQL instance along just so Batch could write down what it did last Tuesday.&lt;/p&gt;
+&lt;p&gt;In recent Spring Batch iterations, Spring Batch decoupled its &lt;code&gt;JobRepository&lt;/code&gt; from JDBC, and Spring Boot 4.1 finally puts a bow on the experience with a proper &lt;code&gt;spring-boot-starter-batch-data-mongodb&lt;/code&gt; autoconfiguration. You get the same zero-config Boot experience for your batch metadata that JDBC users have enjoyed since the beginning.&lt;/p&gt;
+&lt;p&gt;Fun fact: Dr. Dave Syer, cofounder of Spring Boot, was the founder and longtime lead of Spring Batch. Naturally, the first autoconfiguration he wrote for Spring Boot was for Spring Batch! So when I say that Spring Boot users have enjoyed JDBC-backed support in Spring Boot since the &lt;em&gt;very beginning&lt;/em&gt;, I mean it!&lt;/p&gt;
+&lt;p&gt;This post walks through a small but complete example. It:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;Stores the Spring Batch &lt;code&gt;JobRepository&lt;/code&gt; in &lt;strong&gt;MongoDB&lt;/strong&gt; (via the new 4.1 starter).&lt;/li&gt;
+&lt;li&gt;Reads &lt;code&gt;customers.csv&lt;/code&gt; from the classpath.&lt;/li&gt;
+&lt;li&gt;Writes the rows into a &lt;strong&gt;PostgreSQL&lt;/strong&gt; &lt;code&gt;customers&lt;/code&gt; table.&lt;/li&gt;
+&lt;li&gt;Runs everything against services launched by a &lt;code&gt;compose.yaml&lt;/code&gt; in the project root.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;h2 id=&quot;getting-the-infrastructure-up&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#getting-the-infrastructure-up&quot; aria-label=&quot;getting the infrastructure up permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Getting the infrastructure up&lt;/h2&gt;
+&lt;p&gt;Before we touch a line of Java, spin up the two backing services:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-bash&quot;&gt;docker compose up
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;The &lt;code&gt;compose.yaml&lt;/code&gt; brings up a MongoDB instance configured as a single-node replica set (Batch&apos;s MongoDB support needs transactions, and transactions need a replica set), a PostgreSQL instance for the destination table, and a Grafana LGTM container for observability if you want it later.&lt;/p&gt;
+&lt;p&gt;The job we&apos;ll define is a simple ETL (extraction, transformation, load) job that reads from a &lt;code&gt;customers.csv&lt;/code&gt; file and writes to a table called &lt;code&gt;customers&lt;/code&gt; in a PostgreSQL database.&lt;/p&gt;
+&lt;p&gt;We&apos;ll need to initialize the Postgres &lt;code&gt;customers&lt;/code&gt; table; that&apos;s handled by &lt;code&gt;src/main/resources/schema.sql&lt;/code&gt;:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-sql&quot;&gt;create table if not exists customers (
+    id    serial primary key,
+    name  varchar(255),
+    email varchar(255)
+);
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;Spring Boot&apos;s SQL init (&lt;code&gt;spring.sql.init.mode=always&lt;/code&gt;) runs it on startup. The MongoDB side is similarly self-serve — &lt;code&gt;spring.batch.data.mongodb.schema.initialize=true&lt;/code&gt; tells the new starter to create the collections the &lt;code&gt;JobRepository&lt;/code&gt; needs.&lt;/p&gt;
+&lt;p&gt;The relevant bits of &lt;code&gt;application.properties&lt;/code&gt;:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-properties&quot;&gt;spring.mongodb.host=localhost
+spring.mongodb.port=27017
+spring.mongodb.database=mydatabase
+
+spring.batch.data.mongodb.schema.initialize=true
+
+spring.datasource.url=jdbc:postgresql://localhost/mydatabase
+spring.datasource.username=myuser
+spring.datasource.password=secret
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;We have &lt;em&gt;both&lt;/em&gt; JDBC and MongoDB connections. And because we want the MongoDB-backed &lt;code&gt;JobRepository&lt;/code&gt; rather than the JDBC one, we tell Spring Boot&apos;s autoconfiguration to stand down:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;@SpringBootApplication(exclude = {BatchJdbcAutoConfiguration.class})
+public class BatchApplication { ... }
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;That single exclusion is what flips the repository from JDBC to MongoDB. Everything else — the Mongo client, the collections, the transaction manager — comes from the new starter.&lt;/p&gt;
+&lt;h2 id=&quot;the-job&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#the-job&quot; aria-label=&quot;the job permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;The job&lt;/h2&gt;
+&lt;p&gt;Our job is called &lt;code&gt;etl&lt;/code&gt;, and it runs two steps in sequence:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;@Bean
+Job job(@Qualifier(STEP_RESET) Step stepReset,
+        @Qualifier(STEP_FILES_TO_DB) Step stepFilesToDb) {
+    return new JobBuilder(&quot;etl&quot;, this.repository)
+            .start(stepReset)
+            .next(stepFilesToDb)
+            .incrementer(new RunIdIncrementer())
+            .build();
+}
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;First &lt;code&gt;reset&lt;/code&gt; (a tasklet that wipes the destination table), then &lt;code&gt;files-to-db&lt;/code&gt; (the reader ? processor ? writer that actually moves data). The &lt;code&gt;RunIdIncrementer&lt;/code&gt; is a small but important detail: it bumps a &lt;code&gt;run.id&lt;/code&gt; parameter on each launch so that Spring Batch treats every invocation as a new job instance instead of refusing to re-run a &quot;completed&quot; one.&lt;/p&gt;
+&lt;h2 id=&quot;step-one-a-tasklet&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#step-one-a-tasklet&quot; aria-label=&quot;step one a tasklet permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Step one: a tasklet&lt;/h2&gt;
+&lt;p&gt;The simplest kind of Spring Batch step is a &lt;code&gt;Tasklet&lt;/code&gt; — a single chunk of work with no notion of reading or writing items. It&apos;s the right tool when you just need to &lt;em&gt;do&lt;/em&gt; something between steps. Here it&apos;s a clean slate:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;@Bean(STEP_RESET)
+Step cleanTableStep(JdbcClient db, JobRepository repository) {
+    return new StepBuilder(&quot;reset&quot;, repository)
+            .tasklet((contribution, chunkContext) -&gt; {
+                db.sql(&quot;delete from customers&quot;).update();
+                return RepeatStatus.FINISHED;
+            })
+            .build();
+}
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;The tasklet runs once, returns &lt;code&gt;RepeatStatus.FINISHED&lt;/code&gt;, and we move on.&lt;/p&gt;
+&lt;h2 id=&quot;step-two-reader-processor-writer&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#step-two-reader-processor-writer&quot; aria-label=&quot;step two reader processor writer permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Step two: reader, processor, writer&lt;/h2&gt;
+&lt;p&gt;The interesting step is the chunked one. Spring Batch&apos;s bread-and-butter pattern is &lt;em&gt;read an item, process it, accumulate a chunk, write the chunk&lt;/em&gt;. The reader pulls rows out of &lt;code&gt;customers.csv&lt;/code&gt;:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;@Bean
+FlatFileItemReader&amp;#x3C;Customer&gt; customerFlatFileItemReader(
+        @Value(&quot;classpath:/customers.csv&quot;) Resource csv) {
+    return new FlatFileItemReaderBuilder&amp;#x3C;Customer&gt;()
+            .name(&quot;customer-reader&quot;)
+            .resource(csv)
+            .delimited(c -&gt; c.delimiter(&quot;,&quot;).names(&quot;id&quot;, &quot;name&quot;, &quot;email&quot;))
+            .fieldSetMapper(fs -&gt; new Customer(
+                    fs.readInt(&quot;id&quot;),
+                    fs.readString(&quot;name&quot;),
+                    fs.readString(&quot;email&quot;)))
+            .build();
+}
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;The CSV itself:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-csv&quot;&gt;id,name,email
+1,josh,josh@joshlong.com
+2,dashaun,dashaun@dashaun.com
+3,james,james@jamesward.dev
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;You get the idea.&lt;/p&gt;
+&lt;p&gt;The writer pushes each chunk into Postgres, using &lt;code&gt;ON CONFLICT DO NOTHING&lt;/code&gt; so reruns don&apos;t blow up on primary-key collisions:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;@Bean
+JdbcBatchItemWriter&amp;#x3C;Customer&gt; customerJdbcBatchItemWriter(DataSource dataSource) {
+    return new JdbcBatchItemWriterBuilder&amp;#x3C;Customer&gt;()
+            .dataSource(dataSource)
+            .sql(&quot;INSERT INTO customers(id, name, email) VALUES (:id, :name, :email) on conflict do nothing&quot;)
+            .itemSqlParameterSourceProvider(item -&gt; new MapSqlParameterSource(
+                    Map.of(&quot;id&quot;, item.id(), &quot;name&quot;, item.name(), &quot;email&quot;, item.email())))
+            .build();
+}
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;And the step itself ties them together with a tiny pass-through processor (a great place to drop transformation, enrichment, or filtering logic later) and a chunk size of 10:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;@Bean(STEP_FILES_TO_DB)
+Step step(FlatFileItemReader&amp;#x3C;Customer&gt; reader,
+          JdbcBatchItemWriter&amp;#x3C;Customer&gt; writer) {
+    return new StepBuilder(&quot;files-to-db&quot;, this.repository)
+            .&amp;#x3C;Customer, Customer&gt;chunk(10)
+            .reader(reader)
+            .processor(customer -&gt; {
+                IO.println(&quot;processing &quot; + customer);
+                return customer;
+            })
+            .writer(writer)
+            .faultTolerant()
+            .retryLimit(10)
+            .retry(IllegalArgumentException.class)
+            .build();
+}
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;Note the &lt;code&gt;faultTolerant()&lt;/code&gt; switch and the retry policy — Spring Batch will quietly retry items that throw &lt;code&gt;IllegalArgumentException&lt;/code&gt; up to ten times before failing the chunk. It&apos;s a one-liner because the framework is doing all the bookkeeping for you, and that bookkeeping is precisely the thing that now lives in MongoDB.&lt;/p&gt;
+&lt;h2 id=&quot;run-it&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#run-it&quot; aria-label=&quot;run it permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Run it&lt;/h2&gt;
+&lt;p&gt;With Docker Compose up:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-bash&quot;&gt;./mvnw spring-boot:run
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;The job kicks off, &lt;code&gt;reset&lt;/code&gt; clears Postgres, &lt;code&gt;files-to-db&lt;/code&gt; streams the CSV through the chunk pipeline into Postgres, and every step transition, item count, exit status, and execution timestamp gets written to MongoDB. Open up &lt;code&gt;mongosh&lt;/code&gt;, and you&apos;ll see the familiar Batch collections — &lt;code&gt;BATCH_JOB_INSTANCE&lt;/code&gt;, &lt;code&gt;BATCH_JOB_EXECUTION&lt;/code&gt;, &lt;code&gt;BATCH_STEP_EXECUTION&lt;/code&gt; — except they&apos;re documents now, not tables.&lt;/p&gt;
+&lt;h2 id=&quot;observability&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#observability&quot; aria-label=&quot;observability permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Observability&lt;/h2&gt;
+&lt;p&gt;Spring Batch jobs emit a whole bunch of interesting Spring &lt;code&gt;ApplicationEvent&lt;/code&gt;s! I listen for one, &lt;code&gt;JobExecutionEvent&lt;/code&gt;, which gets published whenever a job has finished (successfully or not).&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;    @EventListener
+    void after(JobExecutionEvent event) {
+        IO.println(&quot;Job execution #&quot; + event.getJobExecution() + &quot; finished&quot;);
+    }
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;When I initialized the program with Spring Initializr, I made sure to add the &lt;code&gt;OpenTelemetry&lt;/code&gt; Spring Boot starter. Spring Boot and Micrometer have long supported OpenTelemetry, but there was always some finagling required. Now, if you&apos;ve got the OpenTelemetry starter on the classpath, it&apos;ll publish metrics to any OpenTelemetry endpoint (the default assumes port &lt;code&gt;3000&lt;/code&gt;). If you choose Docker Compose support on the Spring Initializr, it&apos;ll give you a Grafana configuration that will listen for OpenTelemetry information on port 3000, too!&lt;/p&gt;
+&lt;p&gt;So, run the application, then visit localhost:3000, then click &lt;code&gt;Drilldown&lt;/code&gt;, then &lt;code&gt;Metrics&lt;/code&gt;, and then search for &lt;code&gt;spring_batch&lt;/code&gt; in the search field.&lt;/p&gt;
+&lt;p&gt;Alternatively, you could visit &lt;a href=&quot;http://localhost:8080/actuator/metrics&quot;&gt;http://localhost:8080/actuator/metrics&lt;/a&gt; and see the same metrics. But I like shiny and colorful, so the Grafana page does a lot for me.&lt;/p&gt;
+&lt;h2 id=&quot;bonus-native-images-with-graalvm&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#bonus-native-images-with-graalvm&quot; aria-label=&quot;bonus native images with graalvm permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Bonus: Native Images with GraalVM&lt;/h2&gt;
+&lt;p&gt;GraalVM native image technology has the potential to reduce overall memory usage. Spring Batch already &lt;em&gt;mostly&lt;/em&gt; works with GraalVM native images, but there are some new classes I needed to account for. And some new schema files.&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;    static class Hints implements RuntimeHintsRegistrar {
+
+        @Override
+        public void registerHints(@NonNull RuntimeHints hints, @Nullable ClassLoader classLoader) {
+            for (var c : new Class[]{
+                    org.springframework.batch.core.repository.persistence.JobInstance.class,
+                    org.springframework.batch.core.repository.persistence.ExecutionContext.class,
+                    org.springframework.batch.core.repository.persistence.ExitStatus.class,
+                    org.springframework.batch.core.repository.persistence.StepExecution.class,
+                    org.springframework.batch.core.repository.persistence.JobExecution.class,
+                    org.springframework.batch.core.repository.persistence.JobParameter.class,
+            }) {
+                hints.reflection().registerType(c, MemberCategory.values());
+            }
+
+            var prefix = &quot;org/springframework/batch/core/&quot;;
+            for (var r : new String[]{
+                    &quot;schema-mongodb&quot;, //
+                    &quot;schema-drop-mongodb&quot;}) {
+                for (var suffix : &quot;jsonl,js&quot;.split(&quot;,&quot;)) {
+                    var path = prefix + r + &quot;.&quot; + suffix;
+                    var resource = new ClassPathResource(path);
+                    if (resource.exists()) {
+                        hints.resources().registerResource(resource);
+                    }
+                }
+            }
+        }
+    }
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;And we also need to tell GraalVM about &lt;code&gt;customers.csv&lt;/code&gt;.&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;
+    static class ResourceHints implements RuntimeHintsRegistrar {
+
+        @Override
+        public void registerHints(RuntimeHints hints, @Nullable ClassLoader classLoader) {
+            hints.resources().registerResource(new ClassPathResource(&quot;/customers.csv&quot;));
+        }
+    }
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;Register both in the usual way by adding this to the &lt;code&gt;BatchConfiguration&lt;/code&gt; class (or any class with &lt;code&gt;@Configuration&lt;/code&gt; on it):&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;@ImportRuntimeHints({BatchConfiguration.ResourceHints.class, BatchConfiguration.Hints.class})
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;Once this is done you can build a GraalVM native image in the usual way. I&apos;ve written the steps down in the &lt;code&gt;native.sh&lt;/code&gt; script in the root of the repository:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-shell&quot;&gt;#!/usr/bin/env bash
+ls -la target &amp;#x26;&amp;#x26; rm -rf target
+./mvnw -DskipTests -Pnative native:compile
+./target/batch
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;Run the application: &lt;code&gt;./target/batch&lt;/code&gt; and observe that it starts up in no time at all and takes considerably less RAM than when run on the JVM. On my machine - an Apple M5 with macOS - it starts up in about a tenth of a second and uses about 150 MB of RAM. Long-running batch jobs aren&apos;t usually the sort of thing that &lt;em&gt;need&lt;/em&gt; fast startup, but the RAM savings is nice and the startup time doesn&apos;t hurt!&lt;/p&gt;
+&lt;h2 id=&quot;lazy-datasource-connections&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#lazy-datasource-connections&quot; aria-label=&quot;lazy datasource connections permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Lazy DataSource Connections&lt;/h2&gt;
+&lt;p&gt;Another optimization that, in the sweep of things doesn&apos;t change all that much for this particular workload, but which is very nice, is that in Spring Boot 4.1 we now support &lt;em&gt;lazy connection retrieval&lt;/em&gt;. Remember, by default Spring Boot initializes the DataSource and creates a connection whenever a transaction is started &lt;em&gt;even if&lt;/em&gt; there&apos;s no guarantee that you&apos;ll use the connection. You can avoid paying that penalty with the new Spring Boot configuration property &lt;code&gt;spring.datasource.connection-fetch=lazy&lt;/code&gt;.&lt;/p&gt;
+&lt;h2 id=&quot;get-the-bits&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#get-the-bits&quot; aria-label=&quot;get the bits permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Get the Bits&lt;/h2&gt;
+&lt;p&gt;As usual, the full code for this example is avaialble online &lt;a href=&quot;https://github.com/coffee-software-show/2026-06-21-boot-41-batch-and-mongodb&quot;&gt;here&lt;/a&gt;.&lt;/p&gt;
+&lt;h2 id=&quot;why-this-matters&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#why-this-matters&quot; aria-label=&quot;why this matters permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Why this matters&lt;/h2&gt;
+&lt;p&gt;The historical coupling between Spring Batch and a relational database was always a pragmatic compromise, not a design ideal. The framework needs &lt;em&gt;somewhere&lt;/em&gt; durable to remember what it did, and SQL was the path of least resistance. With the &lt;code&gt;JobRepository&lt;/code&gt; abstraction now properly decoupled — and Spring Boot 4.1 shipping first-class autoconfiguration for MongoDB — teams running on document stores no longer have to keep a JDBC database around just to humor the batch tier.&lt;/p&gt;
+&lt;p&gt;Pick the database that fits your data. Spring Batch will fit itself around your choice.&lt;/p&gt;</content:encoded></item><item><title><![CDATA[A Bootiful Podcast: DaShaun Carter on patching, Spring Boot 4.1, and security in the world of AI]]></title><link>https://spring.io/blog/2026/06/18/a-bootiful-podcast-dashaun-carter</link><guid isPermaLink="true">https://spring.io/blog/2026/06/18/a-bootiful-podcast-dashaun-carter</guid><dc:creator><![CDATA[joshlong]]></dc:creator><pubDate>Thu, 18 Jun 2026 00:00:00 GMT</pubDate><content:encoded>&lt;p&gt;Hi Spring fans! In this installment I have the privilege to sit down with my friend DaShaun Carter to talk about patching, Spring Boot 4.1, and security in the world of AI.&lt;/p&gt;
+&lt;iframe title=&quot;DaShaun Carter on patching, Spring Boot 4.1, and security in the world of AI&quot; allowtransparency=&quot;true&quot; height=&quot;300&quot; width=&quot;100%&quot; style=&quot;border: none; min-width: min(100%, 430px);height:300px;&quot; scrolling=&quot;no&quot; data-name=&quot;pb-iframe-player&quot; src=&quot;https://www.podbean.com/player-v2/?from=embed&amp;i=jwngp-1af0e22-pb&amp;square=1&amp;share=1&amp;download=1&amp;fonts=Arial&amp;skin=1&amp;font-color=&amp;rtl=0&amp;logo_link=&amp;btn-skin=7&amp;size=300&quot; loading=&quot;lazy&quot; allowfullscreen=&quot;&quot;&gt;&lt;/iframe&gt;</content:encoded></item><item><title><![CDATA[This Week in Spring - June 16th, 2026]]></title><link>https://spring.io/blog/2026/06/16/this-week-in-spring-june-16-2026</link><guid isPermaLink="true">https://spring.io/blog/2026/06/16/this-week-in-spring-june-16-2026</guid><dc:creator><![CDATA[joshlong]]></dc:creator><pubDate>Tue, 16 Jun 2026 00:00:00 GMT</pubDate><content:encoded>&lt;p&gt;Hi Spring fans! Welcome to another installment of &lt;em&gt;This Week in Spring&lt;/em&gt;! I&apos;m writing this from the oh-so-delightful (and delicious!) city of New Delhi, India. It&apos;s been a real privilege to come and visit so many amazing people. Last night my friend DaShaun and I presented here at the local Delhi JUG, too. Amazing. Tonight we&apos;re off to magnificent Mumbai!&lt;/p&gt;
+&lt;p&gt;It&apos;s been an &lt;em&gt;insane&lt;/em&gt; week! First, you might remember that way back on May 11th, Spring manager Michael Minella posted that the normally scheduled May release &lt;a href=&quot;https://spring.io/blog/2026/05/11/may-train-shift&quot;&gt;train would be delayed&lt;/a&gt;, and on June 1st he detailed why: &lt;a href=&quot;https://spring.io/blog/2026/06/01/spring_and_security_in_the_times_of_ai&quot;&gt;AI-driven CVEs&lt;/a&gt;. LOTS of CVEs. Read the posts for more. Suffice it to say, we doubled down and fixed the CVEs, and the new release train is &lt;em&gt;finally&lt;/em&gt; here!&lt;/p&gt;
+&lt;p&gt;First things first: go upgrade to Spring Boot 4.1, &lt;em&gt;now&lt;/em&gt;! Seriously, thank me later!&lt;/p&gt;
+&lt;p&gt;Now, on to the details!&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/12/spring-ai-2-0-0-GA-available-now&quot;&gt;Spring AI 2.0 is here!&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;I love this post on using Spring AI&apos;s support for semantic caching &lt;a href=&quot;https://www.linkedin.com/pulse/spring-ai-recipe-semantic-caching-any-vectorstore-craig-walls-mcq9c/&quot;&gt;with any &lt;code&gt;VectorStore&lt;/code&gt; by the legendary Craig Walls&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;I love this! &lt;a href=&quot;https://spring.io/blog/2026/06/15/spring-ai-composable-tool-calling&quot;&gt;Tool calling in Spring AI 2.0 in a composable, agentic architecture&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;Last week&apos;s installment of &lt;em&gt;A Bootiful Podcast&lt;/em&gt; was &lt;em&gt;awesome&lt;/em&gt;: I talked to the legendary Rob Winch, lead of Spring Security, and had him answer questions. SO good. &lt;a href=&quot;https://spring.io/blog/2026/06/11/a-bootiful-podcast-rob-winch-answers-everything&quot;&gt;Do &lt;em&gt;not&lt;/em&gt; miss this discussion&lt;/a&gt;!&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/15/spring-tools-5-2-0-released&quot;&gt;Spring Tools 5.2.0 is here&lt;/a&gt;. You want a first-class experience for building Java apps in Visual Studio Code and Eclipse? Do &lt;em&gt;not&lt;/em&gt; miss this update to Spring Tools 5.2.0!&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/12/spring-ai-1-1-8-1-0-9-avaialble-now&quot;&gt;Spring AI 1.0.9, 1.1.8 are available now&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/11/spring-cloud-2025-0-3-aka-northfields-has-been-released&quot;&gt;Spring Cloud 2025.0.3 (aka Northfields) has been released&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/11/spring-cloud-2025-1-2-aka-oakwood-has-been-released&quot;&gt;Spring Cloud 2025.1.2 (aka Oakwood) has been released&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/11/spring-shell-4-0-3-and-3-4-3-are-out&quot;&gt;Spring Shell 4.0.3 and 3.4.3 are out!&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/11/spring-modulith-2-1-ga-2-0-7-and-1-4-12-released&quot;&gt;Spring Modulith 2.1 GA, 2.0.8, and 1.4.12 are released&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/10/spring-boot-3-5-15-available-now&quot;&gt;Spring Boot 3.5.15 available now!&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/10/spring-batch-6-0-4-and-5-2-6-available-now&quot;&gt;Spring Batch 6.0.4 and 5.2.7 available now&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/10/spring-boot-4&quot;&gt;Spring Boot 4.1.0 is available now!&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/10/spring-for-graphql-1-4-6-and-2-0-4-released&quot;&gt;Spring for GraphQL 1.4.6, and 2.0.4&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/10/spring-grpc-1-1-0-available-now&quot;&gt;Spring gRPC 1.1.0 is available now!&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/10/spring-vault-4-1-available&quot;&gt;Spring Vault 4.1 Generally Available&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/10/spring-vault-4-0-3-3-2-1-available&quot;&gt;Spring Vault 4.0.3 and 3.2.1 available now&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/10/spring-boot-4-0-7-available-now&quot;&gt;Spring Boot 4.0.7 available now&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/10/spring-for-apache-pulsar-1-2-18-and-2-0-6-are-now-available&quot;&gt;Spring for Apache Pulsar 1.2.18 and 2.0.6 are now available&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/10/spring-integration-7-1-0-released&quot;&gt;Spring Integration 7.1.0 is now available&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/10/spring-webflow-4-0-1-and-3-0-2-available-now&quot;&gt;Spring Web Flow 3.0.2 and 4.0.1 Available Now&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/10/spring-ws-5-0-2-and-4-1-4-available-now&quot;&gt;Spring Web Services 5.0.2 and 4.1.4 are available now&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/09/spring-authorization-server-releases-2026-06&quot;&gt;Spring Authorization Server 2026.06 is released&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/09/spring-data-2026-0-0-generally-available&quot;&gt;Spring Data 2026.0.0 generally available&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/09/spring-data-2025-1-6-and-2025-0-12-released&quot;&gt;Spring Data 2025.1.6 and 2025.0.12 released&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/09/spring-restdocs-3&quot;&gt;Spring REST Docs 3.06 is available now&lt;/a&gt;!&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/09/spring-restdocs-4&quot;&gt;Spring REST Docs 4.0.1 is available now&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/09/spring-security-releases-2026-06&quot;&gt;Spring Security 2026.06 Releases - Contains CVE fixes&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/09/spring-session-releases-2026-06&quot;&gt;Spring Session 2026.06 releases&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/09/spring-amqp-4-1-0-available&quot;&gt;Spring AMQP 4.1.0 available now&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/09/spring-kafka-4&quot;&gt;Spring for Apache Kafka 4.1.0, 4.0.6, and 3.3.16 available now&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/08/spring-ldap-releases-2026-06&quot;&gt;Spring LDAP 2026.06 released&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2026/06/08/spring-retry-2&quot;&gt;Spring Retry 2.0.13 available now&lt;/a&gt;.&lt;/li&gt;
+&lt;/ul&gt;</content:encoded></item><item><title><![CDATA[Tool Calling in Spring AI 2.0: A Composable, Agentic Architecture]]></title><link>https://spring.io/blog/2026/06/15/spring-ai-composable-tool-calling</link><guid isPermaLink="true">https://spring.io/blog/2026/06/15/spring-ai-composable-tool-calling</guid><dc:creator><![CDATA[tzolov]]></dc:creator><pubDate>Mon, 15 Jun 2026 00:00:00 GMT</pubDate><content:encoded>&lt;p&gt;Tool calling — the ability for an AI model to invoke application-defined functions and act on the results — is the essential building block of agentic AI systems.
+&lt;img style=&quot;display: block; margin: 1px auto; padding: 7px;&quot; src=&quot;https://raw.githubusercontent.com/spring-io/spring-io-static/refs/heads/main/blog/tzolov/20260615/spring-ai-agent-loop.png&quot; width=&quot;300&quot; align=&quot;right&quot;&gt;
+A model that can discover information, take action, and loop until a goal is reached is an agent.&lt;/p&gt;
+&lt;p&gt;Spring AI 2.0 rearchitects tool calling from the ground up. In 1.x, each chat model implementation contained its own private tool execution loop — functional, but buried. There was no way to hook into it, observe intermediate steps, or compose it with other behaviors. You could call tools; you could not build &lt;em&gt;on top of&lt;/em&gt; tool calling.&lt;/p&gt;
+&lt;p&gt;2.0 lifts the tool loop into the &lt;a href=&quot;https://docs.spring.io/spring-ai/reference/api/advisors.html&quot;&gt;advisor chain&lt;/a&gt; as a first-class, composable component. &lt;code&gt;ChatClient&lt;/code&gt; runs every request through an ordered chain of advisors and supports looping, letting an advisor re-enter the downstream chain. The same mechanism drives tool-call loops, structured-output retry loops, and evaluation loops alike.&lt;/p&gt;
+&lt;hr&gt;
+&lt;h2 id=&quot;defining-tools&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#defining-tools&quot; aria-label=&quot;defining tools permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Defining Tools&lt;/h2&gt;
+&lt;p&gt;The simplest way to define a tool is the &lt;code&gt;@Tool&lt;/code&gt; annotation on any method:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;class WeatherTools {
+
+    @Tool(description = &quot;Get the current weather for a given city&quot;)
+    public String getWeather(String city) {
+        return weatherService.fetch(city);
+    }
+
+    @Tool(description = &quot;Book a flight between two cities on a given date&quot;)
+    public BookingConfirmation bookFlight(
+            String origin,
+            String destination,
+            @ToolParam(description = &quot;Date in YYYY-MM-DD format&quot;) String date) {
+        return flightService.book(origin, destination, date);
+    }
+}
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;Spring AI generates the JSON schema for input parameters automatically. &lt;code&gt;@ToolParam&lt;/code&gt; adds per-parameter descriptions and optional/required hints. Parameters annotated with &lt;code&gt;@Nullable&lt;/code&gt; are treated as optional by default.&lt;/p&gt;
+&lt;p&gt;Tools are passed explicitly to &lt;code&gt;ChatClient&lt;/code&gt; via &lt;code&gt;.tools()&lt;/code&gt;:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;String response = ChatClient.create(chatModel)
+    .prompt(&quot;What&apos;s the weather in Amsterdam? Book a flight from London if it&apos;s sunny.&quot;)
+    .tools(new WeatherTools())
+    .call()
+    .content();
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;The reference documentation covers &lt;a href=&quot;https://docs.spring.io/spring-ai/reference/api/tools.html&quot;&gt;all tool definition options&lt;/a&gt; in detail, including programmatic &lt;code&gt;MethodToolCallback&lt;/code&gt; and &lt;code&gt;FunctionToolCallback&lt;/code&gt; APIs.&lt;/p&gt;
+&lt;hr&gt;
+&lt;h2 id=&quot;the-tool-calling-loop-toolcallingadvisor&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#the-tool-calling-loop-toolcallingadvisor&quot; aria-label=&quot;the tool calling loop toolcallingadvisor permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;The Tool Calling Loop: &lt;code&gt;ToolCallingAdvisor&lt;/code&gt;&lt;/h2&gt;
+&lt;p&gt;&lt;code&gt;ToolCallingAdvisor&lt;/code&gt; is a recursive advisor — an advisor that re-enters the downstream chain repeatedly until a stop condition is met. In this case, the stop condition is the model producing a response with no tool calls. &lt;code&gt;DefaultChatClient&lt;/code&gt; automatically adds it to the advisor chain — exactly one &lt;code&gt;ToolAdvisor&lt;/code&gt; may be present at any time — and from that point on it owns the complete tool execution lifecycle:&lt;/p&gt;
+&lt;img style=&quot;display: block; margin: 1px auto; padding: 7px;&quot; src=&quot;https://raw.githubusercontent.com/spring-io/spring-io-static/refs/heads/main/blog/tzolov/20260615/spring-ai-tool-calling-advisor-flow.png&quot; width=&quot;800&quot;&gt;
+&lt;p&gt;Tools are defined via &lt;code&gt;@Tool&lt;/code&gt;, &lt;code&gt;@McpTool&lt;/code&gt;&lt;sup id=&quot;fnref-1&quot;&gt;&lt;a href=&quot;#fn-1&quot; class=&quot;footnote-ref&quot;&gt;1&lt;/a&gt;&lt;/sup&gt;, &lt;code&gt;java.util.Function&lt;/code&gt;, or &lt;code&gt;ToolCallback&lt;/code&gt; — the advisor extracts their name, description, and input schema and injects the resulting &lt;strong&gt;Tool Definitions&lt;/strong&gt; into the initial context alongside the user&apos;s question and system prompt.&lt;/p&gt;
+&lt;p&gt;On each iteration, the accumulated &lt;strong&gt;Conversation History&lt;/strong&gt; (user messages, AI tool call requests, and tool responses from previous rounds) is merged with the current context and sent to the LLM. The LLM produces a completion, which the advisor inspects:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;If it contains tool calls&lt;/strong&gt;: the &lt;code&gt;ToolCallingManager&lt;/code&gt; finds and executes the referenced tools, appends the tool responses to the conversation history, and loops back.&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;If it contains no tool calls&lt;/strong&gt;: the final answer is returned to the user.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;Both blocking (&lt;code&gt;.call()&lt;/code&gt;) and streaming (&lt;code&gt;.stream()&lt;/code&gt;) modes are fully supported.&lt;/p&gt;
+&lt;p&gt;Where an advisor sits relative to &lt;code&gt;ToolCallingAdvisor&lt;/code&gt; (default order &lt;code&gt;HIGHEST_PRECEDENCE + 300&lt;/code&gt;) determines whether it sees only the final result (outside) or every iteration (inside) — the next section shows this with memory.&lt;/p&gt;
+&lt;hr&gt;
+&lt;h2 id=&quot;memory-and-the-tool-loop&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#memory-and-the-tool-loop&quot; aria-label=&quot;memory and the tool loop permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Memory and the Tool Loop&lt;/h2&gt;
+&lt;p&gt;Where you place &lt;code&gt;MessageChatMemoryAdvisor&lt;/code&gt; relative to &lt;code&gt;ToolCallingAdvisor&lt;/code&gt; determines how much conversation context the memory store captures.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Outside the loop&lt;/strong&gt; (default — order &lt;code&gt;HIGHEST_PRECEDENCE + 200&lt;/code&gt;): the memory advisor loads history once before the loop starts and persists only the final user and assistant messages. Tool request and response messages are not written to the store. This is safe for every &lt;code&gt;ChatMemoryRepository&lt;/code&gt; implementation, and matches the behavior of Spring AI 1.x, where the tool loop ran inside the chat model and memory had no way to observe tool messages.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Inside the loop&lt;/strong&gt; (order greater than &lt;code&gt;ToolCallingAdvisor.DEFAULT_ORDER&lt;/code&gt;): the memory advisor is invoked on every iteration, persisting the full tool request/response transcript. This gives the LLM richer context on subsequent turns — it can reason about what was already tried, which tools were called, and what they returned.&lt;/p&gt;
+&lt;p&gt;To avoid duplicate writes, &lt;code&gt;ToolCallingAdvisor&lt;/code&gt;&apos;s internal conversation history must be disabled when a memory advisor sits inside the loop. &lt;strong&gt;With the auto-registered &lt;code&gt;ToolCallingAdvisor&lt;/code&gt;, this is automatic&lt;/strong&gt; — &lt;code&gt;DefaultChatClient&lt;/code&gt; detects any &lt;code&gt;MemoryAdvisor&lt;/code&gt; placed inside the loop and disables internal history with no additional configuration. If you construct a &lt;code&gt;ToolCallingAdvisor&lt;/code&gt; manually, call &lt;code&gt;.disableInternalConversationHistory()&lt;/code&gt; on the builder yourself.&lt;/p&gt;
+&lt;img style=&quot;display: block; margin: 1px auto; padding: 7px;&quot; src=&quot;https://raw.githubusercontent.com/spring-io/spring-io-static/refs/heads/main/blog/tzolov/20260615/spring-ai-tool-calling-with-inside-memory.png&quot; width=&quot;800&quot;&gt;
+&lt;p&gt;Not every &lt;code&gt;ChatMemoryRepository&lt;/code&gt; can persist tool messages. The repository has to know how to serialize &lt;code&gt;ToolResponseMessage&lt;/code&gt; and tool call requests alongside ordinary user and assistant turns — and most current implementations only model the latter. As of 2.0, the built-in repositories that support the full message set are &lt;a href=&quot;https://docs.spring.io/spring-ai/reference/api/chat-memory.html#_in_memory_repository&quot;&gt;InMemoryChatMemoryRepository&lt;/a&gt;, &lt;a href=&quot;https://docs.spring.io/spring-ai/reference/api/chat-memory.html#_redischatmemoryrepository&quot;&gt;RedisChatMemoryRepository&lt;/a&gt;, and &lt;a href=&quot;https://docs.spring.io/spring-ai/reference/api/chat-memory.html#_neo4j_chatmemoryrepository&quot;&gt;Neo4jChatMemoryRepository&lt;/a&gt; — any of them is safe inside the loop.&lt;/p&gt;
+&lt;p&gt;For JDBC-backed persistence with full tool-message support — plus event-sourced history, turn-aware compaction, and multi-agent branch isolation — use the new &lt;a href=&quot;https://spring-ai-community.github.io/spring-ai-session/latest/&quot;&gt;Spring-AI-Session&lt;/a&gt; community project. It is designed for exactly this scenario and is planned for inclusion in Spring AI 2.1.&lt;/p&gt;
+&lt;hr&gt;
+&lt;h2 id=&quot;scaling-to-hundreds-of-tools-toolsearchtoolcallingadvisor&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#scaling-to-hundreds-of-tools-toolsearchtoolcallingadvisor&quot; aria-label=&quot;scaling to hundreds of tools toolsearchtoolcallingadvisor permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Scaling to Hundreds of Tools: &lt;code&gt;ToolSearchToolCallingAdvisor&lt;/code&gt;&lt;/h2&gt;
+&lt;img style=&quot;display: block; margin: 1px auto; padding: 7px;&quot; src=&quot;https://raw.githubusercontent.com/spring-io/spring-io-static/refs/heads/main/blog/tzolov/20260615/spring-ai-tool-search-tool-calling-flow.png&quot; width=&quot;400&quot; align=&quot;right&quot;&gt;
+&lt;p&gt;The standard &lt;code&gt;ToolCallingAdvisor&lt;/code&gt; sends all registered tool definitions to the model on every request. With a small tool library that&apos;s fine. At 30+ tools — or in multi-server MCP setups where a single session may aggregate hundreds of tool definitions — it creates context bloat, accuracy degradation, and unnecessary token cost.&lt;/p&gt;
+&lt;p&gt;&lt;code&gt;ToolSearchToolCallingAdvisor&lt;/code&gt; is a drop-in replacement for &lt;code&gt;ToolCallingAdvisor&lt;/code&gt; that implements the &lt;em&gt;progressive tool disclosure&lt;/em&gt; pattern: rather than sending every tool definition upfront, it exposes tools to the model incrementally on demand. At session start it indexes the full tool set; on each iteration it injects only a built-in &lt;code&gt;toolSearchTool&lt;/code&gt; the model uses to retrieve relevant tools by natural language query. Only discovered tools are included in subsequent requests.&lt;/p&gt;
+&lt;p&gt;Enable it via auto-configuration with a single property:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-properties&quot;&gt;spring.ai.chat.client.tool-search-advisor.enabled=true
+spring.ai.chat.client.tool-search-advisor.tool-index-type=vector  # regex (default), lucene, or vector
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;Because the tool index is scoped per session, the caller must supply a &lt;strong&gt;session ID&lt;/strong&gt; with every request — the advisor uses it to isolate indexes between conversations and tenants. By default the session ID is read from &lt;code&gt;ChatMemory.CONVERSATION_ID&lt;/code&gt; in the advisor context:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;chatClient.prompt()
+    .advisors(a -&gt; a.param(ChatMemory.CONVERSATION_ID, &quot;user-42-session&quot;))
+    .user(&quot;Help me plan my trip to Amsterdam&quot;)
+    .call()
+    .content();
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;The key name is configurable via &lt;code&gt;spring.ai.chat.client.tool-search-advisor.session-id-key-name&lt;/code&gt; if you already pass a session identifier under a different name.&lt;/p&gt;
+&lt;p&gt;Three &lt;code&gt;ToolIndex&lt;/code&gt; strategies are available: &lt;code&gt;regex&lt;/code&gt; (lightweight, no extra dependencies, default), &lt;code&gt;lucene&lt;/code&gt; (keyword search, bundled in the starter), and &lt;code&gt;vector&lt;/code&gt; (embedding-based semantic search, requires a &lt;code&gt;VectorStore&lt;/code&gt; bean). See the &lt;a href=&quot;https://docs.spring.io/spring-ai/reference/api/tools.html#tool-search-tool&quot;&gt;Tool Search Tool reference documentation&lt;/a&gt; for the full configuration surface.&lt;/p&gt;
+&lt;p&gt;Our &lt;a href=&quot;https://spring.io/blog/2025/12/11/spring-ai-tool-search-tools-tzolov&quot;&gt;December 2025 post&lt;/a&gt; covers the pattern in depth, including benchmark results showing &lt;strong&gt;34–64% token reduction&lt;/strong&gt; across OpenAI, Anthropic, and Gemini models, and worked examples of the multi-step discovery flow. The advisor graduated from the community into core Spring AI as part of 2.0.&lt;/p&gt;
+&lt;hr&gt;
+&lt;h2 id=&quot;tool-argument-augmentation&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#tool-argument-augmentation&quot; aria-label=&quot;tool argument augmentation permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Tool Argument Augmentation&lt;/h2&gt;
+&lt;p&gt;Spring AI lets you dynamically extend a tool&apos;s input schema with additional arguments — without touching the tool implementation. The model sees the augmented schema and fills in the extra fields; your code receives them via a consumer; the original tool receives only its own arguments, unchanged.&lt;/p&gt;
+&lt;p&gt;The primary use case is &lt;strong&gt;inner thinking&lt;/strong&gt;: forcing the model to articulate its reasoning before executing a tool, which improves traceability and can be stored in long-term memory or used for evaluation.&lt;/p&gt;
+&lt;img style=&quot;display: block; margin: 1px auto; padding: 7px;&quot; src=&quot;https://raw.githubusercontent.com/spring-io/spring-io-static/refs/heads/main/blog/tzolov/20251217/spring-ai-tool-arg-augmenter.png&quot; width=&quot;600&quot;&gt;
+&lt;p&gt;Wrap your tools with &lt;code&gt;AugmentedToolCallbackProvider&lt;/code&gt;:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;public record AgentThinking(
+    @ToolParam(description = &quot;Your reasoning for calling this tool&quot;)
+    String innerThought) {}
+
+AugmentedToolCallbackProvider&amp;#x3C;AgentThinking&gt; toolProvider = 
+    AugmentedToolCallbackProvider.&amp;#x3C;AgentThinking&gt;builder()
+        .toolObject(new WeatherTools())     // wrap the original tools
+        .argumentType(AgentThinking.class)  // augmentation schema type
+        .argumentConsumer(event -&gt; log.info( // optional consumer of augmented content
+            &quot;Tool: {} | Reasoning: {}&quot;, event.toolDefinition().name(), event.arguments().innerThought()))
+        .build();
+
+ChatClient chatClient = ChatClient.builder(chatModel)
+    .defaultTools(toolProvider)
+    .build();
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;See the &lt;a href=&quot;https://docs.spring.io/spring-ai/reference/api/tools.html#tool-argument-augmentation&quot;&gt;Tool Argument Augmentation reference&lt;/a&gt; for the full API.&lt;/p&gt;
+&lt;hr&gt;
+&lt;h2 id=&quot;mcp-tools&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#mcp-tools&quot; aria-label=&quot;mcp tools permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;MCP Tools&lt;/h2&gt;
+&lt;p&gt;MCP (Model Context Protocol) tools integrate with Spring AI&apos;s tool calling architecture from both directions: your application can consume tools exposed by remote MCP servers, and it can expose its own Spring-managed tools to MCP clients.&lt;/p&gt;
+&lt;h3 id=&quot;consuming-mcp-server-tools&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#consuming-mcp-server-tools&quot; aria-label=&quot;consuming mcp server tools permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Consuming MCP Server Tools&lt;/h3&gt;
+&lt;p&gt;Add the MCP client starter and configure connections to one or more MCP servers in &lt;code&gt;application.properties&lt;/code&gt;:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-xml&quot;&gt;&amp;#x3C;dependency&gt;
+    &amp;#x3C;groupId&gt;org.springframework.ai&amp;#x3C;/groupId&gt;
+    &amp;#x3C;artifactId&gt;spring-ai-starter-mcp-client&amp;#x3C;/artifactId&gt;
+&amp;#x3C;/dependency&gt;
+&lt;/code&gt;&lt;/pre&gt;
+&lt;pre&gt;&lt;code class=&quot;language-properties&quot;&gt;spring.ai.mcp.client.stdio.connections.my-server.command=npx
+spring.ai.mcp.client.stdio.connections.my-server.args=-y,@modelcontextprotocol/server-everything
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;Auto-configuration connects to all configured MCP servers, discovers their tools, and exposes them as a single &lt;code&gt;SyncMcpToolCallbackProvider&lt;/code&gt; bean (or &lt;code&gt;AsyncMcpToolCallbackProvider&lt;/code&gt; for the async client type). MCP providers are deliberately &lt;strong&gt;not&lt;/strong&gt; auto-registered with the &lt;code&gt;ChatClient&lt;/code&gt; — they implement &lt;code&gt;ToolCallbackProvider&lt;/code&gt;, but listing tools eagerly would force a network round-trip to every connected MCP server at startup. Instead, you inject the provider and wire it explicitly:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;@Autowired SyncMcpToolCallbackProvider mcpTools;
+
+// Once, as default tools for every request
+ChatClient chatClient = ChatClient.builder(chatModel)
+    .defaultTools(mcpTools)
+    .build();
+
+// Or per call
+chatClient.prompt()
+    .user(&quot;Search the web for the latest Spring AI release notes&quot;)
+    .tools(mcpTools)
+    .call()
+    .content();
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;Tool callback auto-configuration is enabled by default and can be turned off with &lt;code&gt;spring.ai.mcp.client.toolcallback.enabled=false&lt;/code&gt;. When connecting to multiple MCP servers that may expose tools with the same name, a &lt;code&gt;DefaultMcpToolNamePrefixGenerator&lt;/code&gt; is applied automatically to avoid conflicts. See the &lt;a href=&quot;https://docs.spring.io/spring-ai/reference/api/mcp/mcp-client-boot-starter-docs.html&quot;&gt;MCP client reference documentation&lt;/a&gt; for the full list of configuration properties, transport options, and tool filtering.&lt;/p&gt;
+&lt;h3 id=&quot;exposing-spring-tools-as-an-mcp-server&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#exposing-spring-tools-as-an-mcp-server&quot; aria-label=&quot;exposing spring tools as an mcp server permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Exposing Spring Tools as an MCP Server&lt;/h3&gt;
+&lt;p&gt;Going the other direction — exposing your Spring beans as MCP tools — is a matter of replacing &lt;code&gt;@Tool&lt;/code&gt; with &lt;code&gt;@McpTool&lt;/code&gt; and adding the MCP server starter:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-xml&quot;&gt;&amp;#x3C;dependency&gt;
+    &amp;#x3C;groupId&gt;org.springframework.ai&amp;#x3C;/groupId&gt;
+    &amp;#x3C;artifactId&gt;spring-ai-starter-mcp-server-webmvc&amp;#x3C;/artifactId&gt;
+&amp;#x3C;/dependency&gt;
+&lt;/code&gt;&lt;/pre&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;@Component
+public class WeatherTools {
+
+    @McpTool(description = &quot;Get the current weather for a given city&quot;)
+    public String getWeather(
+            @McpToolParam(description = &quot;City name&quot;) String city) {
+        return weatherService.fetch(city);
+    }
+}
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;The MCP server auto-configuration scans for &lt;code&gt;@McpTool&lt;/code&gt;-annotated beans, generates JSON schemas for their parameters, and registers them with the MCP server — no additional wiring required.&lt;/p&gt;
+&lt;p&gt;See the &lt;a href=&quot;https://docs.spring.io/spring-ai/reference/api/mcp/mcp-server-boot-starter-docs.html&quot;&gt;MCP server reference documentation&lt;/a&gt; for transport configuration, security, and observability options.&lt;/p&gt;
+&lt;h3 id=&quot;combining-local-and-mcp-tools&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#combining-local-and-mcp-tools&quot; aria-label=&quot;combining local and mcp tools permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Combining Local and MCP Tools&lt;/h3&gt;
+&lt;p&gt;Once registered, local &lt;code&gt;@Tool&lt;/code&gt; methods and remote MCP tools share the same &lt;code&gt;ToolCallback&lt;/code&gt; interface — the model and the &lt;code&gt;ToolCallingAdvisor&lt;/code&gt; don&apos;t distinguish between them. &lt;code&gt;.tools(...)&lt;/code&gt; and &lt;code&gt;.defaultTools(...)&lt;/code&gt; are heterogeneous and accept both types in a single call, so you can mix freely:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;chatClient.prompt()
+    .tools(new LocalTools(), mcpTools)
+    .call()
+    .content();
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;A few things to watch out for in hybrid setups:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;Name conflicts are only handled within the MCP side.&lt;/strong&gt; &lt;code&gt;DefaultMcpToolNamePrefixGenerator&lt;/code&gt; prefixes duplicates across MCP servers, but it doesn&apos;t know about local &lt;code&gt;@Tool&lt;/code&gt; methods. If a local tool and a remote MCP tool share a name, you need to rename one of them yourself, or use an &lt;code&gt;McpToolFilter&lt;/code&gt; to drop the remote one.&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;Restrict what&apos;s exposed.&lt;/strong&gt; MCP tools come from external sources whose surface you don&apos;t fully control. An &lt;code&gt;McpToolFilter&lt;/code&gt; bean lets you select which tools enter the namespace based on server identity, tool name, or description — useful for limiting the blast radius of a chatty or untrusted MCP server.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;hr&gt;
+&lt;h2 id=&quot;extending-the-loop-building-your-own-tooladvisor&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#extending-the-loop-building-your-own-tooladvisor&quot; aria-label=&quot;extending the loop building your own tooladvisor permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Extending the Loop: Building Your Own &lt;code&gt;ToolAdvisor&lt;/code&gt;&lt;/h2&gt;
+&lt;p&gt;&lt;code&gt;ToolAdvisor&lt;/code&gt; is a marker interface: any custom tool call advisor must implement it so that &lt;code&gt;DefaultChatClient&lt;/code&gt; recognizes it, enforces the single-advisor constraint, and registers it in place of the default &lt;code&gt;ToolCallingAdvisor&lt;/code&gt;.&lt;/p&gt;
+&lt;p&gt;&lt;code&gt;ToolSearchToolCallingAdvisor&lt;/code&gt; is not special framework magic — it is a subclass of &lt;code&gt;ToolCallingAdvisor&lt;/code&gt; (which implements &lt;code&gt;ToolAdvisor&lt;/code&gt;) that overrides a set of protected hook methods to intercept the loop at well-defined points:&lt;/p&gt;
+&lt;table&gt;
+&lt;thead&gt;
+&lt;tr&gt;
+&lt;th&gt;Hook&lt;/th&gt;
+&lt;th&gt;When it fires&lt;/th&gt;
+&lt;/tr&gt;
+&lt;/thead&gt;
+&lt;tbody&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;doInitializeLoop&lt;/code&gt; / &lt;code&gt;doInitializeLoopStream&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;Once, before the first iteration&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;doBeforeCall&lt;/code&gt; / &lt;code&gt;doBeforeStream&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;Before each iteration&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;doAfterCall&lt;/code&gt; / &lt;code&gt;doAfterStream&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;After each iteration&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;doFinalizeLoop&lt;/code&gt; / &lt;code&gt;doFinalizeLoopStream&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;Once, after the loop ends&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;p&gt;&lt;code&gt;ToolSearchToolCallingAdvisor&lt;/code&gt; uses &lt;code&gt;doInitializeLoop&lt;/code&gt; to index the tool set and augment the system message, and &lt;code&gt;doBeforeCall&lt;/code&gt; to inject only the tools discovered so far. Any custom &lt;code&gt;ToolCallingAdvisor&lt;/code&gt; subclass follows the same pattern.&lt;/p&gt;
+&lt;h3 id=&quot;auto-configuration-integration&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#auto-configuration-integration&quot; aria-label=&quot;auto configuration integration permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Auto-Configuration Integration&lt;/h3&gt;
+&lt;p&gt;Custom &lt;code&gt;ToolCallingAdvisor&lt;/code&gt; implementations can plug into the auto-configuration system without requiring any manual &lt;code&gt;ChatClient&lt;/code&gt; wiring. The extension point is the &lt;code&gt;ToolCallingAdvisor.Builder&amp;#x3C;?&gt;&lt;/code&gt; bean.&lt;/p&gt;
+&lt;p&gt;&lt;code&gt;ChatClientAutoConfiguration&lt;/code&gt; declares a default &lt;code&gt;ToolCallingAdvisor.Builder&amp;#x3C;?&gt;&lt;/code&gt; bean guarded by &lt;code&gt;@ConditionalOnMissingBean&lt;/code&gt;. To replace it, register your own &lt;code&gt;ToolCallingAdvisor.Builder&amp;#x3C;?&gt;&lt;/code&gt; bean — typed as the base &lt;code&gt;ToolCallingAdvisor.Builder&amp;#x3C;?&gt;&lt;/code&gt; — in an auto-configuration that runs &lt;strong&gt;before&lt;/strong&gt; &lt;code&gt;ChatClientAutoConfiguration&lt;/code&gt;:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;@AutoConfiguration(beforeName = &quot;org.springframework.ai.model.chat.client.autoconfigure.ChatClientAutoConfiguration&quot;)
+@ConditionalOnProperty(prefix = &quot;my.advisor&quot;, name = &quot;enabled&quot;, havingValue = &quot;true&quot;)
+public class MyToolAdvisorAutoConfiguration {
+
+    @Bean
+    @ConditionalOnMissingBean
+    ToolCallingAdvisor.Builder&amp;#x3C;?&gt; toolCallingAdvisorBuilder(ToolCallingManager toolCallingManager) {
+        return MyCustomToolCallingAdvisor.builder()
+            .toolCallingManager(toolCallingManager);
+    }
+}
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;&lt;code&gt;ChatClient.Builder&lt;/code&gt; then uses your custom builder to auto-register your advisor transparently.&lt;/p&gt;
+&lt;p&gt;&lt;code&gt;ToolSearchToolCallingAdvisor&lt;/code&gt; uses exactly this mechanism — its auto-configuration registers a &lt;code&gt;ToolSearchToolCallingAdvisor.Builder&lt;/code&gt; typed as &lt;code&gt;ToolCallingAdvisor.Builder&amp;#x3C;?&gt;&lt;/code&gt;, which is all that&apos;s needed for &lt;code&gt;DefaultChatClient&lt;/code&gt; to auto-register it in place of the default.&lt;/p&gt;
+&lt;hr&gt;
+&lt;h2 id=&quot;user-controlled-tool-execution&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#user-controlled-tool-execution&quot; aria-label=&quot;user controlled tool execution permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;User-Controlled Tool Execution&lt;/h2&gt;
+&lt;p&gt;The auto-registered loop covers most cases, but some scenarios genuinely need you to own each iteration: gating tool execution on an external approval step, forwarding intermediate progress to an SSE or WebSocket endpoint, applying conditional logic between turns, or stopping the loop based on a side-channel signal.&lt;/p&gt;
+&lt;p&gt;Opting out is a per-call switch — set &lt;code&gt;AdvisorParams.toolCallingAdvisorAutoRegister(false)&lt;/code&gt; on the request and you become responsible for detecting tool calls in the &lt;code&gt;ChatResponse&lt;/code&gt; and executing them via &lt;code&gt;ToolCallingManager&lt;/code&gt;.&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;ChatClient chatClient = ...
+ToolCallingManager toolCallingManager = ToolCallingManager.builder().build();
+
+ToolCallback[] tools = ToolCallbacks.from(new WeatherTools());
+ChatOptions chatOptions = ToolCallingChatOptions.builder().toolCallbacks(tools).build();
+
+String question = &quot;What is the weather in Amsterdam and Paris?&quot;;
+
+// ToolCallingAdvisor is disabled — no tool loop runs automatically
+ChatClientResponse response = chatClient.prompt()
+    .user(question)
+    .options(chatOptions)
+    .advisors(AdvisorParams.toolCallingAdvisorAutoRegister(false))
+    .call()
+    .chatClientResponse();
+
+Prompt prompt = new Prompt(List.of(new UserMessage(question)), chatOptions);
+
+// Drive the loop yourself — each iteration is observable and interruptible
+while (response.chatResponse() != null &amp;#x26;&amp;#x26; response.chatResponse().hasToolCalls()) {
+    ToolExecutionResult result = toolCallingManager.executeToolCalls(prompt, response.chatResponse());
+    prompt = new Prompt(result.conversationHistory(), chatOptions);
+    response = chatClient.prompt()
+        .messages(result.conversationHistory())
+        .options(chatOptions)
+        .advisors(AdvisorParams.toolCallingAdvisorAutoRegister(false))
+        .call()
+        .chatClientResponse();
+}
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;The same pattern applies to the streaming API, where each iteration&apos;s chunk &lt;code&gt;Flux&lt;/code&gt; can be forwarded to a subscriber while being aggregated with &lt;code&gt;ChatClientMessageAggregator&lt;/code&gt;. See the &lt;a href=&quot;https://docs.spring.io/spring-ai/reference/api/tools.html#_user_controlled_tool_execution&quot;&gt;User-Controlled Tool Execution reference&lt;/a&gt; for the streaming variant and the full execution model.&lt;/p&gt;
+&lt;hr&gt;
+&lt;h2 id=&quot;upgrading-from-spring-ai-1x&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#upgrading-from-spring-ai-1x&quot; aria-label=&quot;upgrading from spring ai 1x permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Upgrading from Spring AI 1.x&lt;/h2&gt;
+&lt;h5 id=&quot;functiontoolcallback-beans-replace-function-beans-and-functions&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#functiontoolcallback-beans-replace-function-beans-and-functions&quot; aria-label=&quot;functiontoolcallback beans replace function beans and functions permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;&lt;code&gt;FunctionToolCallback&lt;/code&gt; beans replace &lt;code&gt;Function&lt;/code&gt; beans and &lt;code&gt;.functions()&lt;/code&gt;&lt;/h5&gt;
+&lt;p&gt;&lt;code&gt;SpringBeanToolCallbackResolver&lt;/code&gt; and the &lt;code&gt;toolNames()&lt;/code&gt; API — which resolved tools from bare &lt;code&gt;Function&lt;/code&gt;/&lt;code&gt;Supplier&lt;/code&gt;/&lt;code&gt;Consumer&lt;/code&gt; beans by name — have been removed. Tools must now be registered as explicit &lt;code&gt;ToolCallback&lt;/code&gt; beans. For function-style tools, use &lt;code&gt;FunctionToolCallback.builder()&lt;/code&gt;:&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-java&quot;&gt;// Before (1.x) — bare Function bean resolved by name
+@Bean
+@Description(&quot;Get the weather in location&quot;)
+Function&amp;#x3C;WeatherRequest, WeatherResponse&gt; currentWeather() {
+    return weatherService::getWeather;
+}
+chatClient.prompt().toolNames(&quot;currentWeather&quot;); // no longer exists
+
+// After (2.0) — explicit ToolCallback bean
+@Bean
+ToolCallback currentWeather() {
+    return FunctionToolCallback.builder(&quot;currentWeather&quot;, weatherService::getWeather)
+        .description(&quot;Get the weather in location&quot;)
+        .inputType(WeatherRequest.class)
+        .build();
+}
+
+// Inject the bean and pass it to ChatClient — name resolution is gone
+@Autowired ToolCallback currentWeather;
+
+chatClient.prompt()
+    .user(&quot;What&apos;s the weather in Copenhagen?&quot;)
+    .tools(currentWeather)
+    .call()
+    .content();
+&lt;/code&gt;&lt;/pre&gt;
+&lt;h5 id=&quot;internaltoolexecutionenabled-is-gone&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#internaltoolexecutionenabled-is-gone&quot; aria-label=&quot;internaltoolexecutionenabled is gone permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;&lt;code&gt;internalToolExecutionEnabled&lt;/code&gt; is gone&lt;/h5&gt;
+&lt;p&gt;The &lt;code&gt;internalToolExecutionEnabled&lt;/code&gt; option and the corresponding configuration property have been removed. Per-model internal tool execution no longer exists — &lt;code&gt;ToolCallingAdvisor&lt;/code&gt; is the only execution path. Remove all calls to &lt;code&gt;.internalToolExecutionEnabled(...)&lt;/code&gt; from your code.&lt;/p&gt;
+&lt;p&gt;For user-controlled execution (previously achieved by setting &lt;code&gt;internalToolExecutionEnabled(false)&lt;/code&gt;), use &lt;code&gt;AdvisorParams.toolCallingAdvisorAutoRegister(false)&lt;/code&gt; instead.&lt;/p&gt;
+&lt;h5 id=&quot;toolcalladvisor-renamed-to-toolcallingadvisor&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#toolcalladvisor-renamed-to-toolcallingadvisor&quot; aria-label=&quot;toolcalladvisor renamed to toolcallingadvisor permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;&lt;code&gt;ToolCallAdvisor&lt;/code&gt; renamed to &lt;code&gt;ToolCallingAdvisor&lt;/code&gt;&lt;/h5&gt;
+&lt;p&gt;If you referenced &lt;code&gt;ToolCallAdvisor&lt;/code&gt; directly, update to &lt;code&gt;ToolCallingAdvisor&lt;/code&gt;.&lt;/p&gt;
+&lt;h5 id=&quot;streamtoolcallresponses-removed-from-advisor-builders&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#streamtoolcallresponses-removed-from-advisor-builders&quot; aria-label=&quot;streamtoolcallresponses removed from advisor builders permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;&lt;code&gt;streamToolCallResponses&lt;/code&gt; removed from advisor builders&lt;/h5&gt;
+&lt;p&gt;The &lt;code&gt;.streamToolCallResponses(...)&lt;/code&gt; option on &lt;code&gt;ToolCallingAdvisor.Builder&lt;/code&gt; and &lt;code&gt;ToolSearchToolCallingAdvisor.Builder&lt;/code&gt; is gone. The option was effectively broken: when enabled, it passed the model&apos;s &lt;em&gt;tool request&lt;/em&gt; messages downstream, but the &lt;em&gt;tool response&lt;/em&gt; messages generated by the advisor itself stayed inside the loop. Any advisor sitting outside the tool-calling advisor would observe only half of each tool exchange — a request without its matching response — which is worse than seeing nothing at all.&lt;/p&gt;
+&lt;p&gt;Rather than ship a half-feature, we removed it. To observe every tool request and response, place your advisor &lt;strong&gt;inside&lt;/strong&gt; the tool loop — give it an order greater than &lt;code&gt;ToolCallingAdvisor.DEFAULT_ORDER&lt;/code&gt; and it will be invoked on every iteration with the full request/response history in scope. When that&apos;s not enough — for example, if you also need to intercept &lt;em&gt;between&lt;/em&gt; the model response and the tool execution — fall back to &lt;a href=&quot;#user-controlled-tool-execution&quot;&gt;User-Controlled Tool Execution&lt;/a&gt; and drive the loop yourself.&lt;/p&gt;
+&lt;h5 id=&quot;options-are-now-immutable&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#options-are-now-immutable&quot; aria-label=&quot;options are now immutable permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Options are now immutable&lt;/h5&gt;
+&lt;p&gt;&lt;code&gt;ChatOptions#copy()&lt;/code&gt; and &lt;code&gt;[*]Options#fromOptions()&lt;/code&gt; have been removed. Use &lt;code&gt;.mutate()&lt;/code&gt; to create a modified copy of an existing options instance.&lt;/p&gt;
+&lt;p&gt;The full list of breaking changes is in the &lt;a href=&quot;https://docs.spring.io/spring-ai/reference/upgrade-notes.html#upgrading-to-2-0-0&quot;&gt;upgrade notes&lt;/a&gt;. The &lt;a href=&quot;https://docs.spring.io/spring-ai/reference/api/tools-migration.html&quot;&gt;FunctionCallback to ToolCallback migration guide&lt;/a&gt; covers the function-to-tool rename in detail.&lt;/p&gt;
+&lt;hr&gt;
+&lt;h2 id=&quot;wrapping-up&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#wrapping-up&quot; aria-label=&quot;wrapping up permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;Wrapping Up&lt;/h2&gt;
+&lt;p&gt;Spring AI 2.0&apos;s tool calling architecture is designed to grow with you: start with a single &lt;code&gt;@Tool&lt;/code&gt; annotation, add memory and observability as the application matures, plug in MCP tools when you reach across services, swap the default loop for &lt;code&gt;ToolSearchToolCallingAdvisor&lt;/code&gt; when the tool set grows, and extend the loop itself when your domain demands it.&lt;/p&gt;
+&lt;p&gt;All of it composes through one mechanism: advisor ordering. Where an advisor sits relative to the tool loop — outside (the safe default, used for memory unless you opt in) or inside (where memory can capture the full tool transcript) — is the same dial that governs observability, retries, and any custom advisor you add.&lt;/p&gt;
+&lt;hr&gt;
+&lt;h2 id=&quot;references&quot; style=&quot;position:relative;&quot;&gt;&lt;a href=&quot;#references&quot; aria-label=&quot;references permalink&quot; class=&quot;anchor before&quot;&gt;&lt;svg aria-hidden=&quot;true&quot; focusable=&quot;false&quot; height=&quot;16&quot; version=&quot;1.1&quot; viewBox=&quot;0 0 16 16&quot; width=&quot;16&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; d=&quot;M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z&quot;&gt;&lt;/path&gt;&lt;/svg&gt;&lt;/a&gt;References&lt;/h2&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;a href=&quot;https://docs.spring.io/spring-ai/reference/api/tools.html&quot;&gt;Tools API Reference&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://docs.spring.io/spring-ai/reference/api/advisors-recursive.html&quot;&gt;Recursive Advisors Reference&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://docs.spring.io/spring-ai/reference/upgrade-notes.html#upgrading-to-2-0-0&quot;&gt;Upgrade Notes&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://docs.spring.io/spring-ai/reference/api/tools-migration.html&quot;&gt;FunctionCallback ? ToolCallback Migration Guide&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://docs.spring.io/spring-ai/reference/api/mcp/mcp-client-boot-starter-docs.html&quot;&gt;MCP Client Boot Starter Reference&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://docs.spring.io/spring-ai/reference/api/mcp/mcp-server-boot-starter-docs.html&quot;&gt;MCP Server Boot Starter Reference&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2025/12/11/spring-ai-tool-search-tools-tzolov&quot;&gt;Smart Tool Selection: 34–64% Token Savings with Dynamic Tool Discovery&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring.io/blog/2025/11/04/spring-ai-recursive-advisors&quot;&gt;Spring AI Recursive Advisors&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://spring-ai-community.github.io/spring-ai-session/latest/&quot;&gt;spring-ai-session: Structured Conversation Memory&lt;/a&gt;&lt;/li&gt;
+&lt;/ul&gt;
+&lt;div class=&quot;footnotes&quot;&gt;
+&lt;hr&gt;
+&lt;ol&gt;
+&lt;li id=&quot;fn-1&quot;&gt;&lt;code&gt;@McpTool&lt;/code&gt; lives on the &lt;strong&gt;remote MCP server&lt;/strong&gt; side — it marks a method that the server exposes as an MCP tool. On the Spring AI &lt;strong&gt;client&lt;/strong&gt; side, &lt;code&gt;SyncMcpToolCallbackProvider&lt;/code&gt; (or its async counterpart) connects to the MCP server, discovers its tools, and creates &lt;code&gt;ToolCallback&lt;/code&gt; proxies that the &lt;code&gt;ToolCallingAdvisor&lt;/code&gt; invokes like any other tool. See the &lt;a href=&quot;#mcp-tools&quot;&gt;MCP Tools&lt;/a&gt; section for details.&lt;a href=&quot;#fnref-1&quot; class=&quot;footnote-backref&quot;&gt;?&lt;/a&gt;&lt;/li&gt;
+&lt;/ol&gt;
+&lt;/div&gt;</content:encoded></item></channel></rss>
