@@ -10,7 +10,7 @@ import java.util.List;
 
 @RestController
 @RequestMapping("/api/vehicles")
-@CrossOrigin(origins = "*") // फ्रंटएंड (React) कनेक्ट करण्यासाठी
+@CrossOrigin(origins = "http://localhost:5173")
 public class VehicleController {
 
     @Autowired
@@ -18,7 +18,8 @@ public class VehicleController {
 
     @PostMapping("/add")
     public Vehicle addVehicle(@RequestBody Vehicle vehicle) {
-        return vehicleService.addVehicle(vehicle);
+    	System.out.println("Received Vehicle Data: " + vehicle.getVehicleName());
+    	return vehicleService.addVehicle(vehicle);
     }
 
     @GetMapping("/view")
